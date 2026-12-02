@@ -161,12 +161,48 @@ _PROGRESS_PRINT_LOCK = threading.Lock()
 
 
 class _ProgressMuxer:
-    """Thread-safe multiplexer keeping overall progress monotonic across overlapped pipeline stages."""
+    """Thread-safe multiplexer keeping primary/background progress separated and monotonic."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._max_overall = 0.0
+        self._seq = 0
         self._slots: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _slot_priority(slot_key: str, seq: int) -> Tuple[int, int]:
+        is_bg = 1 if slot_key.startswith("dub_") else 0
+        return (is_bg, seq)
+
+    def _build_payload_locked(self) -> Optional[Dict[str, Any]]:
+        if not self._slots:
+            return None
+        ordered = sorted(
+            self._slots.values(),
+            key=lambda it: self._slot_priority(str(it["slot"]), int(it["seq"])),
+        )
+        p = ordered[0]
+        s = ordered[1] if len(ordered) >= 2 else None
+        payload: Dict[str, Any] = {
+            "stage": p["stage"],
+            "pct": p["pct"],
+            "detail": p["detail"],
+        }
+        if self._max_overall > 0.0 or p["overall_pct"] is not None:
+            payload["overall_pct"] = round(self._max_overall, 1)
+        if p["overall_detail"] is not None:
+            payload["overall_detail"] = p["overall_detail"]
+        if s is not None:
+            payload["bg"] = {
+                "slot": s["slot"],
+                "stage": s["stage"],
+                "pct": s["pct"],
+                "detail": s["detail"],
+                "overall_detail": s["overall_detail"] or "",
+            }
+        else:
+            payload["bg"] = None
+        return payload
 
     def _emit(
         self,
@@ -178,28 +214,27 @@ class _ProgressMuxer:
         overall_detail: Optional[str],
     ) -> None:
         with self._lock:
+            existing = self._slots.get(slot_key)
+            if existing is not None:
+                seq = int(existing["seq"])
+            else:
+                self._seq += 1
+                seq = self._seq
             self._slots[slot_key] = {
+                "slot": slot_key,
+                "seq": seq,
                 "stage": stage,
                 "pct": round(float(pct), 1),
                 "detail": detail,
+                "overall_pct": overall_pct,
+                "overall_detail": overall_detail,
             }
-            eff_overall: Optional[float] = None
             if overall_pct is not None:
                 self._max_overall = max(self._max_overall, min(100.0, float(overall_pct)))
-                eff_overall = round(self._max_overall, 1)
-            elif self._max_overall > 0.0:
-                eff_overall = round(self._max_overall, 1)
-            payload: Dict[str, Any] = {
-                "stage": stage,
-                "pct": round(float(pct), 1),
-                "detail": detail,
-            }
-            if eff_overall is not None:
-                payload["overall_pct"] = eff_overall
-            if overall_detail is not None:
-                payload["overall_detail"] = overall_detail
-        with _PROGRESS_PRINT_LOCK:
-            print("@@PROGRESS " + json.dumps(payload, ensure_ascii=False), flush=True)
+            payload = self._build_payload_locked()
+        if payload is not None:
+            with _PROGRESS_PRINT_LOCK:
+                print("@@PROGRESS " + json.dumps(payload, ensure_ascii=False), flush=True)
 
     @contextlib.contextmanager
     def bind(self, slot_key: str):
@@ -219,6 +254,12 @@ class _ProgressMuxer:
             yield
         finally:
             _PROGRESS_SINK_TLS.sink = prev_sink
+            with self._lock:
+                self._slots.pop(slot_key, None)
+                payload = self._build_payload_locked()
+            if payload is not None:
+                with _PROGRESS_PRINT_LOCK:
+                    print("@@PROGRESS " + json.dumps(payload, ensure_ascii=False), flush=True)
 
 
 class _AbortCoordinator:
@@ -279,10 +320,11 @@ def emit_progress(
     detail: str,
     overall_pct: Optional[float] = None,
     overall_detail: Optional[str] = None,
+    sink: Optional[Callable[..., None]] = None,
 ) -> None:
-    sink = getattr(_PROGRESS_SINK_TLS, "sink", None)
-    if sink is not None:
-        sink(stage, pct, detail, overall_pct, overall_detail)
+    eff_sink = sink if sink is not None else getattr(_PROGRESS_SINK_TLS, "sink", None)
+    if eff_sink is not None:
+        eff_sink(stage, pct, detail, overall_pct, overall_detail)
         return
     payload: Dict[str, Any] = {
         "stage": stage,
@@ -6978,6 +7020,7 @@ def dub_workdir(
     cancel_event: Optional[threading.Event] = None,
 ) -> Path:
     require_tools(cfg, ["ffmpeg", "ffprobe"])
+    _bound_dub_sink = getattr(_PROGRESS_SINK_TLS, "sink", None)
     manifest_path = work_dir / "manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"manifest.json не найден в {work_dir}")
@@ -7043,7 +7086,7 @@ def dub_workdir(
                 def up_cb(pct: float, detail: str, ci=idx) -> None:
                     frac = (ci + max(0.0, pct) / 100.0) / max(1, total_chunks)
                     ov = stage_base_pct + stage_span_pct * 0.30 * frac
-                    emit_progress("upload", pct, f"Кусок {ci+1}/{total_chunks}: {detail}", ov, f"{overall_label}Выгрузка в облако {ci+1}/{total_chunks}")
+                    emit_progress("upload", pct, f"Кусок {ci+1}/{total_chunks}: {detail}", ov, f"{overall_label}Выгрузка в облако {ci+1}/{total_chunks}", sink=_bound_dub_sink)
 
                 u = upload_stub_auto(stub, cached_url=ch.get("uploaded_url", ""), progress_cb=up_cb)
                 ch["uploaded_url"] = u
@@ -7066,7 +7109,7 @@ def dub_workdir(
             else:
                 def vot_cb(pct: float, detail: str, ci=idx) -> None:
                     ov = stage_base_pct + stage_span_pct * (0.30 + 0.40 * ((ci + 0.5) / max(1, total_chunks)))
-                    emit_progress("translate", pct, f"Кусок {ci+1}/{total_chunks}: {detail}", ov, f"{overall_label}Перевод Яндекса {ci+1}/{total_chunks}")
+                    emit_progress("translate", pct, f"Кусок {ci+1}/{total_chunks}: {detail}", ov, f"{overall_label}Перевод Яндекса {ci+1}/{total_chunks}", sink=_bound_dub_sink)
 
                 require_tools(cfg, ["vot_cli"])
                 mp3 = run_vot_download(
@@ -7473,10 +7516,11 @@ def download_range_workdir(
         explicit_workdir=explicit_workdir, force=force, part_num=part_num,
     )
     work_dir.mkdir(parents=True, exist_ok=True)
+    _bound_dl_sink = getattr(_PROGRESS_SINK_TLS, "sink", None)
 
     def dl_cb(pct: float, detail: str) -> None:
         ov = stage_base_pct + stage_span_pct * 0.85 * (max(0.0, pct) / 100.0)
-        emit_progress("download", pct, detail, ov, f"{overall_label}Скачивание {pct:.0f}%")
+        emit_progress("download", pct, detail, ov, f"{overall_label}Скачивание {pct:.0f}%", sink=_bound_dl_sink)
 
     orig_valid_dur = _probe_media_valid(cfg, orig_mkv, min_streams=2) if (not force) else 0.0
     raw_audio_info: Optional[Dict[str, Any]] = None
@@ -7688,7 +7732,7 @@ def download_range_workdir(
 
     def sl_cb(pct: float, detail: str) -> None:
         ov = stage_base_pct + stage_span_pct * (0.90 + 0.10 * pct / 100.0)
-        emit_progress("slice", pct, detail, ov, f"{overall_label}Подготовка аудио-кусков")
+        emit_progress("slice", pct, detail, ov, f"{overall_label}Подготовка аудио-кусков", sink=_bound_dl_sink)
 
     active_cur = (predub_opts or {}).get("_active_mgr") or predub_mgr
     manifest_path = create_cloud_stubs_and_manifest(

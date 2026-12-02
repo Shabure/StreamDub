@@ -154,6 +154,8 @@ class StreamDubApp:
         self.manual_entries: list[tuple[dict, ttk.Entry]] = []
         self._loaded_manual_workdir: str = ""
         self.stage_indeterminate = False
+        self.bg_indeterminate = False
+        self._bg_visible = False
         self._spawn_lock = threading.Lock()
         self._is_busy_state = False
         self._stop_requested = False
@@ -339,6 +341,7 @@ class StreamDubApp:
         style.map("TCombobox", fieldbackground=[("readonly", field)], selectbackground=[("readonly", field)], selectforeground=[("readonly", fg)])
         style.configure("Blue.Horizontal.TProgressbar", troughcolor="#0f1218", background=accent, bordercolor="#2a3142", lightcolor=accent, darkcolor=accent)
         style.configure("Green.Horizontal.TProgressbar", troughcolor="#0f1218", background="#10b981", bordercolor="#2a3142", lightcolor="#10b981", darkcolor="#10b981")
+        style.configure("Violet.Horizontal.TProgressbar", troughcolor="#0f1218", background="#8b5cf6", bordercolor="#2a3142", lightcolor="#8b5cf6", darkcolor="#8b5cf6")
 
     def _build_ui(self) -> None:
         top = ttk.Frame(self.root, style="Bg.TFrame")
@@ -370,14 +373,24 @@ class StreamDubApp:
         ttk.Label(pb_card, text="Общий прогресс:", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
         self.pb_overall = ttk.Progressbar(pb_card, style="Green.Horizontal.TProgressbar", maximum=100, value=0)
         self.pb_overall.grid(row=0, column=1, sticky="ew", pady=2)
-        self.lbl_overall = ttk.Label(pb_card, text="Готов к работе", style="CardMuted.TLabel", width=36, anchor="e")
+        self.lbl_overall = ttk.Label(pb_card, text="Готов к работе", style="CardMuted.TLabel", width=50, anchor="e")
         self.lbl_overall.grid(row=0, column=2, sticky="e", padx=(10, 0), pady=2)
 
         ttk.Label(pb_card, text="Текущий этап:", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=2)
         self.pb_stage = ttk.Progressbar(pb_card, style="Blue.Horizontal.TProgressbar", maximum=100, value=0)
         self.pb_stage.grid(row=1, column=1, sticky="ew", pady=2)
-        self.lbl_stage = ttk.Label(pb_card, text="Ожидание запуска", style="CardMuted.TLabel", width=36, anchor="e")
+        self.lbl_stage = ttk.Label(pb_card, text="Ожидание запуска", style="CardMuted.TLabel", width=50, anchor="e")
         self.lbl_stage.grid(row=1, column=2, sticky="e", padx=(10, 0), pady=2)
+
+        self.lbl_bg_title = ttk.Label(pb_card, text="Фон (сборка):", style="CardMuted.TLabel")
+        self.lbl_bg_title.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=2)
+        self.pb_bg = ttk.Progressbar(pb_card, style="Violet.Horizontal.TProgressbar", maximum=100, value=0)
+        self.pb_bg.grid(row=2, column=1, sticky="ew", pady=2)
+        self.lbl_bg = ttk.Label(pb_card, text="", style="CardMuted.TLabel", width=50, anchor="e")
+        self.lbl_bg.grid(row=2, column=2, sticky="e", padx=(10, 0), pady=2)
+        self.lbl_bg_title.grid_remove()
+        self.pb_bg.grid_remove()
+        self.lbl_bg.grid_remove()
 
         log_bar = ttk.Frame(status_wrap, style="Bg.TFrame")
         log_bar.pack(fill="x", pady=(0, 4))
@@ -909,6 +922,7 @@ class StreamDubApp:
             return
         self._probe_req_source = src
         self._set_busy(True, "Анализ ссылки / файла...")
+        self._set_bg_progress(None)
         self._set_stage_progress(-1, "Получаем данные о видео и форматах...")
         self._spawn_engine(
             ["probe", "--url", src, "--route-mode", self._get_route_mode_val(), "--downloads-dir", str(dl_dir)],
@@ -1241,6 +1255,7 @@ class StreamDubApp:
         os.replace(tmp_spec, spec_path)
 
         self._set_busy(True, "Запуск автоматического конвейера...")
+        self._set_bg_progress(None)
         self._set_overall_progress(0, "Старт...")
         self._set_stage_progress(0, "Подготовка...")
         self._spawn_engine(["pipeline", "--spec-json", str(spec_path)], on_done=self._after_pipeline_done)
@@ -1560,6 +1575,7 @@ class StreamDubApp:
         self._set_stage_progress(pct, detail)
         if "overall_pct" in pg:
             self._set_overall_progress(float(pg["overall_pct"]), str(pg.get("overall_detail") or ""))
+        self._set_bg_progress(pg.get("bg"))
 
     def _set_stage_progress(self, pct: float, detail: str) -> None:
         if pct < 0:
@@ -1573,12 +1589,56 @@ class StreamDubApp:
                 self.pb_stage.configure(mode="determinate")
                 self.stage_indeterminate = False
             self.pb_stage["value"] = max(0.0, min(100.0, pct))
-        self.lbl_stage.configure(text=detail[:52])
+        self.lbl_stage.configure(text=detail[:50])
 
     def _set_overall_progress(self, pct: float, detail: str) -> None:
         self.pb_overall["value"] = max(0.0, min(100.0, pct))
         if detail:
-            self.lbl_overall.configure(text=f"{pct:.0f}% | {detail[:46]}")
+            self.lbl_overall.configure(text=f"{pct:.0f}% | {detail[:44]}")
+
+    def _set_bg_progress(self, bg: dict | None) -> None:
+        if not isinstance(bg, dict):
+            if getattr(self, "bg_indeterminate", False) and hasattr(self, "pb_bg"):
+                self.pb_bg.stop()
+                self.pb_bg.configure(mode="determinate")
+                self.bg_indeterminate = False
+            if getattr(self, "_bg_visible", False) and hasattr(self, "pb_bg"):
+                self.lbl_bg_title.grid_remove()
+                self.pb_bg.grid_remove()
+                self.lbl_bg.grid_remove()
+                self._bg_visible = False
+            return
+
+        if not hasattr(self, "pb_bg"):
+            return
+
+        if not getattr(self, "_bg_visible", False):
+            self.lbl_bg_title.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=2)
+            self.pb_bg.grid(row=2, column=1, sticky="ew", pady=2)
+            self.lbl_bg.grid(row=2, column=2, sticky="e", padx=(10, 0), pady=2)
+            self._bg_visible = True
+
+        pct = float(bg.get("pct", 0.0))
+        if pct < 0:
+            if not self.bg_indeterminate:
+                self.pb_bg.configure(mode="indeterminate")
+                self.pb_bg.start(14)
+                self.bg_indeterminate = True
+        else:
+            if self.bg_indeterminate:
+                self.pb_bg.stop()
+                self.pb_bg.configure(mode="determinate")
+                self.bg_indeterminate = False
+            self.pb_bg["value"] = max(0.0, min(100.0, pct))
+
+        od = str(bg.get("overall_detail") or "").strip()
+        det = str(bg.get("detail") or "").strip()
+        if ": " in od:
+            part_pfx = od.split(": ", 1)[0]
+            lbl_txt = f"{part_pfx}: {det}" if det else od
+        else:
+            lbl_txt = det or od
+        self.lbl_bg.configure(text=lbl_txt[:50])
 
     def _set_busy(self, busy: bool, status_text: str = "") -> None:
         self._is_busy_state = busy
@@ -1614,6 +1674,7 @@ class StreamDubApp:
         merged_info_payload=None,
     ) -> None:
         self._set_busy(False)
+        self._set_bg_progress(None)
         if self._stop_requested:
             self._set_stage_progress(0.0, "Остановлено")
             self.lbl_overall.configure(text="Остановлено пользователем")
