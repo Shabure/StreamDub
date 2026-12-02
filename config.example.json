@@ -1,0 +1,19 @@
+{
+  "ffmpeg": "",
+  "ffprobe": "",
+  "yt_dlp": "",
+  "node": "",
+  "vot_cli": "",
+  "vlc": "",
+  "downloads_dir": "downloads",
+  "default_quality": 1440,
+  "cloud_chunk_sec": 14400,
+  "workers": 12,
+  "source_lang": "en",
+  "target_lang": "ru",
+  "yandex_oauth_token": "",
+  "yt_cookies_mode": "auto",
+  "yt_cookies_file": "cookies.txt",
+  "yt_cookies_browser": "",
+  "route_mode": "auto"
+}

@@ -1,0 +1,42 @@
+# Local configuration, secrets, and auth cookies
+config.json
+config.lock
+config.json.corrupt
+cookies.txt
+*.cookies
+
+# Runtime logs and transient job specs
+_last_job.json
+_startup.log
+last_run.log
+last_run.log.*
+StreamDub_crash.log
+
+# Downloaded media and local binary bundles
+downloads/
+bin/*
+!bin/README.md
+
+# Archives and media outputs
+*.7z
+*.zip
+*.tar.gz
+*.mkv
+*.mp4
+*.webm
+*.m4a
+*.mp3
+*.wav
+*.xspf
+*.part
+*.tmp
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+Thumbs.db
