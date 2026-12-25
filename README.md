@@ -1,97 +1,90 @@
-# StreamDub
+# StreamDub v2.0
 
-Портативный кроссплатформенный инструмент (Windows, Linux, macOS) для быстрой загрузки VOD и LIVE-записей YouTube в 2K/4K, автоматического перевода и озвучки на русский язык через Яндекс (`vot-cli`) с приглушением оригинала (30% / 100%) и сборки MKV без перекодирования видео.
+Портативное приложение на чистом Rust (единый бинарник без Python-рантайма) для скачивания длинных YouTube VOD и LIVE-записей (включая 10+ часовые стримы), автоматического перевода и озвучки на русский язык через Яндекс (`vot-cli`) с адаптивным приглушением оригинала (30% / 100%) и сборки двухдорожечного MKV без перекодирования видео.
 
 ## Возможности
 
-- Работа через графический интерфейс (`app_gui.py`) и CLI (`stream_dub.py`).
-- Поддержка Windows, Linux и macOS: автопоиск `ffmpeg`, `ffprobe`, `yt-dlp`, `vot-cli`, `node`/`deno`/`bun` и `vlc`.
-- Быстрое скачивание длинных 10+ часовых стримов, параллельная нарезка и предозвучка чанков, переключение маршрута сети (`auto` / `proxy` / `direct`).
-- Настраиваемая папка сохранения (по умолчанию `downloads` рядом со скриптами, либо любой другой локальный или внешний диск).
-- Сборка готовых частей `_RU.mkv` в общий MKV или XSPF-плейлист при нехватке места на диске.
-
-## Требования
-
-- Python 3.9 или новее с поддержкой `tkinter`.
-- `ffmpeg` и `ffprobe` в системном `PATH` или в папке `bin/`.
-- `vot-cli` (`python bootstrap.py --install-vot` скачает официальный бинарник под вашу ОС в `bin/`).
-- Python-зависимости из `requirements.txt` (`requests`, `yt-dlp[default]`) ставятся автоматически в `.venv` при первом запуске лаунчера.
-- Опционально: `Node.js` (или `deno`/`bun`) для YouTube JS-рантайма и `VLC` для кнопки быстрого открытия результата.
+- **Чистый Rust**: нативный GPU-интерфейс (`eframe`/`egui`) и быстрый асинхронный CLI (`tokio`) в одном файле `streamdub.exe`.
+- **Установка утилит в 1 клик**: команда `streamdub setup` (или кнопка в GUI) сама скачивает `vot-cli`, `yt-dlp` и `ffmpeg`/`ffprobe` в локальную папку `bin/`, не засоряя Git бинарниками.
+- **Умное дробление по 4 часа**: автоматически учитывает ограничение API Яндекс Перевода (14400 с), поглощает короткий хвост до 5 с и склеивает готовые части в единый MKV (либо создает `.xspf` плейлист при нехватке места).
+- **Двухдорожечный MKV без перекодирования видео**:
+  - Дорожка 1 (по умолчанию): `RU Dub (Adaptive 30/100)` - голос 100%, фон приглушается до 30% во время речи и плавно возвращается к 100%.
+  - Дорожка 2: `Original 100%` - оригинальный звук без изменений.
+- **Мост для AI-агентов**: все команды поддерживают `--json` (NDJSON-поток событий) и описаны в [AGENTS.md](AGENTS.md). Никаких лишних MCP-серверов не требуется.
+- **Приватность**: `config.json`, `cookies.txt`, `downloads/`, `bin/` и логи исключены через `.gitignore`, а токены автоматически маскируются (`[REDACTED]`) в логах и сообщениях об ошибках.
 
 ## Быстрый старт
 
-### 1. Клонирование и установка `vot-cli`
+### 1. Сборка из исходников
+
+Требуется Rust (edition 2021). На Windows для сборки из исходников нужен тулчейн `x86_64-pc-windows-msvc` (Visual Studio Build Tools) либо `x86_64-pc-windows-gnu` с MinGW/w64devkit (`as.exe` для `raw-dylib` библиотек импорта). Сам скомпилированный бинарник `streamdub.exe` работает автономно без Python, компилятора и дополнительных рантаймов:
 
 ```bash
-git clone git@github.com:Shabure/StreamDub.git
+git clone https://github.com/Shabure/StreamDub.git
 cd StreamDub
-python bootstrap.py --install-vot
+cargo build --release
 ```
 
-На Linux / macOS используйте `python3`:
+Готовый файл появится по пути `target/release/streamdub.exe` (на Linux/macOS: `target/release/streamdub`). Скопируйте его в корень папки `StreamDub`.
+
+### 2. Установка внешних утилит
 
 ```bash
-python3 bootstrap.py --install-vot
+streamdub setup
 ```
 
-### 2. Запуск GUI
-
-- **Windows**: запустите двойным кликом `StreamDub.bat` (или `python app_gui.py`).
-- **Linux**: выполните `chmod +x StreamDub.sh && ./StreamDub.sh`.
-- **macOS**: выполните `chmod +x StreamDub.sh StreamDub.command` и запустите двойным кликом `StreamDub.command` в Finder или `./StreamDub.sh` из терминала.
-
-Для проверки окружения без запуска окна:
+Проверка готовности окружения:
 
 ```bash
-python bootstrap.py --check
+streamdub check-env
 ```
 
-## Папка сохранения и конфигурация
+### 3. Запуск GUI
 
-- По умолчанию рабочие файлы и готовые видео сохраняются в `downloads/` рядом с программой (`"downloads_dir": "downloads"` в `config.json`).
-- В GUI (первая вкладка, поле "Папка сохранения:") можно выбрать или ввести любую другую папку/диск, увидеть актуальный остаток места и сбросить путь кнопкой "По умолчанию".
-- Файл `config.json` создается локально из настроек по умолчанию (`config.example.json` служит шаблоном) и **не отслеживается в Git**.
-- Если в системе уже есть личный `config.json` и `cookies.txt`, держите их только локально и не добавляйте в коммиты (`cookies.txt` содержит вашу сессию YouTube, а `config.json` может содержать `yandex_oauth_token`).
+Запустите `streamdub.exe` двойным кликом (без аргументов). Доступны две вкладки:
 
-## Примеры CLI (`stream_dub.py`)
+- **1. Мастер (Авто)** - вставка ссылки YouTube или выбор файла, разбор на 4-часовые части, выбор качества/папки сохранения/языка/маршрута сети, живые голоса Яндекса, запуск и отмена с живым прогрессом.
+- **2. Ручной режим, склейка и утилиты** - нарезка локального видео (`prep-local`), доозвучка рабочей папки (`dub` с автовыгрузкой, ручными URL или локальными MP3), склейка MKV или генерация `.xspf`, установка/обновление утилит в 1 клик.
 
-Проверка метаданных и уже скачанных частей:
+## Использование CLI
+
+Полный автоматический цикл по ссылке:
 
 ```bash
-python stream_dub.py probe --url "https://www.youtube.com/watch?v=VIDEO_ID" --downloads-dir "S:/Streams"
+streamdub auto --url "https://www.youtube.com/watch?v=VIDEO_ID" --quality 1440 --json
 ```
 
-Загрузка диапазона в заданную папку:
+Проверка ссылки и доступных диапазонов:
 
 ```bash
-python stream_dub.py download --url "https://www.youtube.com/watch?v=VIDEO_ID" --start 00:00:00 --end 02:00:00 --quality 1440 --downloads-dir "S:/Streams"
+streamdub probe --url "https://www.youtube.com/watch?v=VIDEO_ID" --json
 ```
 
-Подготовка локального видеофайла к озвучке:
+Нарезка локального файла под озвучку:
 
 ```bash
-python stream_dub.py prep-local --file "/path/to/video.mkv" --downloads-dir "/path/to/output"
+streamdub prep-local --file "./video.mkv"
 ```
 
-## Работа с Git и откат версий
-
-Проверка статуса и истории:
+Сборка готовой рабочей папки с локальными MP3:
 
 ```bash
-git status
-git log --oneline --decorate -n 10
+streamdub dub --workdir "./downloads/local_video" --local-mp3 "./part1.mp3"
 ```
 
-Обновление локальной копии на новом ПК:
+Склейка нескольких частей MKV (или создание VLC-плейлиста):
 
 ```bash
-git pull origin main
+streamdub merge --output "./downloads/full_RU.mkv" "./part1_RU.mkv" "./part2_RU.mkv"
+streamdub merge --playlist-only --output "./downloads/full_RU.xspf" "./part1_RU.mkv" "./part2_RU.mkv"
 ```
 
-Откат к стабильному тегу или коммиту:
+## Конфигурация и безопасность
 
-```bash
-git checkout v1.0.0
-# либо сброс ветки main на нужный тег (осторожно с локальными правками)
-git reset --hard v1.0.0
-```
+- Шаблон настроек: `config.example.json`. Рабочий файл `config.json` создается локально и игнорируется Git.
+- Для YouTube с авторизацией положите файл `cookies.txt` рядом с бинарником (никогда не коммитьте его!).
+- Токен Яндекс Перевода для живых голосов можно передавать через переменную окружения `STREAMDUB_YANDEX_TOKEN` или сохранять в локальном `config.json`.
+
+## Лицензия
+
+MIT

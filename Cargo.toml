@@ -1,0 +1,45 @@
+[package]
+name = "streamdub"
+version = "2.0.0"
+edition = "2021"
+description = "Fast portable YouTube VOD/LIVE downloader and Yandex VOT Russian dual-track MKV dubber"
+license = "MIT"
+
+[[bin]]
+name = "streamdub"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+bytes = "1.9"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+futures-util = "0.3"
+hex = "0.4"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream", "multipart"] }
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tar = "0.4"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "fs"] }
+url = "2.5"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

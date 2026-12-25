@@ -17,6 +17,11 @@ downloads/
 bin/*
 !bin/README.md
 
+# Rust build artifacts and local executables
+target/
+streamdub.exe
+streamdub
+
 # Archives and media outputs
 *.7z
 *.zip
@@ -31,7 +36,7 @@ bin/*
 *.part
 *.tmp
 
-# Python environments and caches
+# Legacy Python environments and caches
 .venv/
 venv/
 __pycache__/

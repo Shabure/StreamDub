@@ -1,17 +1,19 @@
-# Папка для локальных бинарников StreamDub
+# Папка локальных бинарников StreamDub
 
-Эта папка хранит внешние утилиты локально (в `.gitignore` исключены все файлы здесь, кроме этого `README.md`), чтобы не загружать тяжелые исполняемые файлы в Git.
+Эта папка хранит внешние обновляемые утилиты локально (в `.gitignore` исключены все файлы здесь, кроме этого `README.md`), чтобы не коммитить тяжелые исполняемые файлы в Git.
 
-Автоматическая установка `vot-cli` под текущую ОС и архитектуру (Windows x64, Linux x64/arm64, macOS x64/arm64):
-
-```bash
-python bootstrap.py --install-vot
-```
-
-На Linux / macOS:
+Автоматическая установка под текущую ОС и архитектуру выполняется одной командой (или кнопкой в GUI):
 
 ```bash
-python3 bootstrap.py --install-vot
+streamdub setup
 ```
 
-В эту же папку при желании можно положить локальные `ffmpeg`, `ffprobe`, `yt-dlp` или `node` (`ffmpeg.exe`, `ffprobe.exe`, `yt-dlp.exe`, `node.exe` на Windows) - `portable_env.py` найдет их автоматически раньше системного `PATH`.
+Выборочная установка:
+
+```bash
+streamdub setup --only vot
+streamdub setup --only ytdlp
+streamdub setup --only ffmpeg
+```
+
+При желании сюда можно вручную положить `ffmpeg`, `ffprobe`, `yt-dlp`, `vot-cli` или `node` (`*.exe` на Windows) - `streamdub` найдет их в `bin/` раньше системного `PATH`.
