@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,6 +27,139 @@ use url::Url;
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const YANDEX_CLIENT_ID: &str = "1666fbe22f3749c581002a4f97b2592d";
 const YANDEX_REDIRECT_URI: &str = "https://oauth.yandex.ru/verification_code";
+const CHUNK_TOOLTIP: &str = "Максимальная длина одной части при разбиении длинных видео для озвучки Яндекса (лимит API Яндекса - 4 ч / 240 мин). Выберите готовый вариант или введите вручную: например 90 (мин), 90м, 1.5ч, 2ч, 1:30.";
+const CHUNK_PRESETS: &[(u32, &str)] = &[
+    (1800, "30 мин"),
+    (3600, "1 ч"),
+    (7200, "2 ч"),
+    (10800, "3 ч"),
+    (14400, "4 ч (макс.)"),
+];
+
+pub fn format_chunk_human(sec: u32) -> String {
+    if sec >= 3600 && sec % 3600 == 0 {
+        format!("{} ч", sec / 3600)
+    } else if sec >= 3600 && sec % 60 == 0 {
+        format!("{} ч {} м", sec / 3600, (sec % 3600) / 60)
+    } else if sec >= 60 && sec % 60 == 0 {
+        format!("{} мин", sec / 60)
+    } else {
+        format!("{sec} с")
+    }
+}
+
+pub fn parse_chunk_input(raw: &str) -> Result<u32, String> {
+    let s = raw.trim().to_lowercase();
+    if s.is_empty() {
+        return Err("Введите длительность (от 1 мин до 4 ч).".to_string());
+    }
+    let total_f64 = if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').map(|p| p.trim()).collect();
+        match parts.as_slice() {
+            [hh, mm] => {
+                let h = hh
+                    .parse::<u32>()
+                    .map_err(|_| "Неверный формат ЧЧ:ММ (пример: 1:30).".to_string())?;
+                let m = mm
+                    .parse::<u32>()
+                    .map_err(|_| "Неверный формат ЧЧ:ММ (пример: 1:30).".to_string())?;
+                if m >= 60 {
+                    return Err("Минуты должны быть от 00 до 59.".to_string());
+                }
+                (h as f64) * 3600.0 + (m as f64) * 60.0
+            }
+            [hh, mm, ss] => {
+                let h = hh
+                    .parse::<u32>()
+                    .map_err(|_| "Неверный формат ЧЧ:ММ:СС.".to_string())?;
+                let m = mm
+                    .parse::<u32>()
+                    .map_err(|_| "Неверный формат ЧЧ:ММ:СС.".to_string())?;
+                let sec_p = ss
+                    .parse::<u32>()
+                    .map_err(|_| "Неверный формат ЧЧ:ММ:СС.".to_string())?;
+                if m >= 60 || sec_p >= 60 {
+                    return Err("Минуты и секунды должны быть от 00 до 59.".to_string());
+                }
+                (h as f64) * 3600.0 + (m as f64) * 60.0 + (sec_p as f64)
+            }
+            _ => return Err("Неверный формат времени (пример: 1:30 или 1:30:00).".to_string()),
+        }
+    } else {
+        let chars: Vec<char> = s.chars().collect();
+        let mut idx = 0usize;
+        let mut acc = 0.0f64;
+        let mut parsed_any = false;
+        while idx < chars.len() {
+            while idx < chars.len() && chars[idx].is_whitespace() {
+                idx += 1;
+            }
+            if idx >= chars.len() {
+                break;
+            }
+            let num_start = idx;
+            while idx < chars.len() && (chars[idx].is_ascii_digit() || matches!(chars[idx], '.' | ',')) {
+                idx += 1;
+            }
+            if idx == num_start {
+                return Err("Пример ввода: 90, 90м, 1.5ч, 2ч, 3600с или 1:30.".to_string());
+            }
+            let num_str: String = chars[num_start..idx]
+                .iter()
+                .map(|&c| if c == ',' { '.' } else { c })
+                .collect();
+            let val = num_str
+                .parse::<f64>()
+                .map_err(|_| format!("Не удалось разобрать число: {num_str}"))?;
+            while idx < chars.len() && chars[idx].is_whitespace() {
+                idx += 1;
+            }
+            let unit_start = idx;
+            while idx < chars.len() && chars[idx].is_alphabetic() {
+                idx += 1;
+            }
+            let unit: String = chars[unit_start..idx].iter().collect();
+            let mult = match unit.as_str() {
+                "" | "м" | "мин" | "минут" | "минута" | "минуты" | "m" | "min" | "mins" => 60.0,
+                "ч" | "час" | "часа" | "часов" | "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+                "с" | "сек" | "секунд" | "секунда" | "секунды" | "s" | "sec" | "secs" => 1.0,
+                other => {
+                    return Err(format!("Неизвестная единица \"{other}\" (используйте ч, мин, с)."));
+                }
+            };
+            acc += val * mult;
+            parsed_any = true;
+        }
+        if !parsed_any {
+            return Err("Введите длительность (от 1 мин до 4 ч).".to_string());
+        }
+        acc
+    };
+    if !total_f64.is_finite() || total_f64 <= 0.0 {
+        return Err("Длительность должна быть больше нуля.".to_string());
+    }
+    let rounded = total_f64.round();
+    if !(60.0..=14400.0).contains(&rounded) {
+        return Err("Допустимо от 1 мин (60 с) до 4 ч (14400 с - лимит Яндекса).".to_string());
+    }
+    Ok(rounded as u32)
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let packed = include_bytes!("../assets/app_icon_64.rgba.zlib");
+    let mut decoder = flate2::read::ZlibDecoder::new(&packed[..]);
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    decoder.read_to_end(&mut rgba).ok()?;
+    if rgba.len() == 64 * 64 * 4 {
+        Some(egui::IconData {
+            rgba,
+            width: 64,
+            height: 64,
+        })
+    } else {
+        None
+    }
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum ActiveTab {
@@ -465,6 +598,8 @@ pub struct StreamDubGui {
     download_only: bool,
     custom_start: String,
     custom_end: String,
+    chunk_input: String,
+    chunk_input_err: Option<String>,
     probe_result: Option<ProbeResult>,
     range_rows: Vec<RangeRow>,
 
@@ -525,6 +660,7 @@ impl StreamDubGui {
         let (tx, rx) = mpsc::channel();
         let (itx, irx) = mpsc::channel();
         let default_q = cfg.default_quality;
+        let chunk_input = format_chunk_human(cfg.cloud_chunk_sec);
         let lively = !cfg.yandex_oauth_token.trim().is_empty();
         let log_path = base.join("last_run.log");
         let init_line = format!("[OK] StreamDub v{} (Rust pure binary)", env!("CARGO_PKG_VERSION"));
@@ -545,6 +681,8 @@ impl StreamDubGui {
             download_only: false,
             custom_start: String::new(),
             custom_end: String::new(),
+            chunk_input,
+            chunk_input_err: None,
             probe_result: None,
             range_rows: Vec::new(),
             local_file_input: String::new(),
@@ -1280,21 +1418,59 @@ impl StreamDubGui {
                     ui.label("Потоки:");
                     ui.add(egui::DragValue::new(&mut self.cfg.workers).range(1..=18));
                     ui.add_space(8.0);
-                    ui.label("Блок (с):");
-                    egui::ComboBox::from_id_salt("chunk_cb")
-                        .width(76.0)
-                        .selected_text(format!("{} с", self.cfg.cloud_chunk_sec))
-                        .show_ui(ui, |ui| {
-                            for cs in [3600u32, 7200, 10800, 14400] {
-                                ui.selectable_value(&mut self.cfg.cloud_chunk_sec, cs, format!("{cs} с"));
+                    ui.label("Нарезка:").on_hover_text(CHUNK_TOOLTIP);
+                    let chunk_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.chunk_input)
+                                .desired_width(68.0)
+                                .hint_text("4 ч"),
+                        )
+                        .on_hover_text(CHUNK_TOOLTIP);
+                    let commit_chunk = chunk_resp.lost_focus()
+                        || (chunk_resp.has_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if commit_chunk {
+                        match parse_chunk_input(&self.chunk_input) {
+                            Ok(sec) => {
+                                self.cfg.cloud_chunk_sec = sec;
+                                self.chunk_input = format_chunk_human(sec);
+                                self.chunk_input_err = None;
                             }
-                        });
+                            Err(err) => {
+                                self.chunk_input_err = Some(err);
+                            }
+                        }
+                    }
+                    let cur_preset = CHUNK_PRESETS
+                        .iter()
+                        .find(|(s, _)| *s == self.cfg.cloud_chunk_sec)
+                        .map(|(_, l)| *l)
+                        .unwrap_or("Свое");
+                    egui::ComboBox::from_id_salt("chunk_cb")
+                        .width(106.0)
+                        .selected_text(cur_preset)
+                        .show_ui(ui, |ui| {
+                            for &(cs, lbl) in CHUNK_PRESETS {
+                                if ui
+                                    .selectable_value(&mut self.cfg.cloud_chunk_sec, cs, lbl)
+                                    .clicked()
+                                {
+                                    self.chunk_input = format_chunk_human(cs);
+                                    self.chunk_input_err = None;
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(CHUNK_TOOLTIP);
                     ui.add_space(8.0);
                     ui.label("Языки:");
                     ui.add(egui::TextEdit::singleline(&mut self.cfg.source_lang).desired_width(34.0));
                     ui.label("->");
                     ui.add(egui::TextEdit::singleline(&mut self.cfg.target_lang).desired_width(34.0));
                 });
+                if let Some(ref err) = self.chunk_input_err {
+                    ui.colored_label(Color32::from_rgb(239, 68, 68), format!("Нарезка: {err}"));
+                }
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1894,11 +2070,15 @@ fn parse_oauth_code_input(raw_input: &str, expected_state: &str) -> Result<Strin
 }
 
 pub fn run_gui() -> eframe::Result<()> {
+    let mut vp = egui::ViewportBuilder::default()
+        .with_inner_size([960.0, 780.0])
+        .with_min_inner_size([780.0, 600.0])
+        .with_title("StreamDub v2.0");
+    if let Some(icon) = load_app_icon() {
+        vp = vp.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 780.0])
-            .with_min_inner_size([780.0, 600.0])
-            .with_title("StreamDub v2.0"),
+        viewport: vp,
         ..Default::default()
     };
     eframe::run_native(
@@ -1910,7 +2090,7 @@ pub fn run_gui() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_oauth_code_input;
+    use super::{format_chunk_human, parse_chunk_input, parse_oauth_code_input};
 
     #[test]
     fn oauth_callback_enforces_state_and_parses_variants() {
@@ -1926,5 +2106,34 @@ mod tests {
         assert_eq!(parse_oauth_code_input("7654321", "abc").unwrap(), "7654321");
         assert!(parse_oauth_code_input("   ", "abc").is_err());
         assert!(parse_oauth_code_input("bad code", "abc").is_err());
+    }
+
+    #[test]
+    fn chunk_duration_format_and_parse_work() {
+        assert_eq!(format_chunk_human(1800), "30 мин");
+        assert_eq!(format_chunk_human(3600), "1 ч");
+        assert_eq!(format_chunk_human(5400), "1 ч 30 м");
+        assert_eq!(format_chunk_human(14400), "4 ч");
+        assert_eq!(format_chunk_human(95), "95 с");
+
+        assert_eq!(parse_chunk_input("90").unwrap(), 5400);
+        assert_eq!(parse_chunk_input("90м").unwrap(), 5400);
+        assert_eq!(parse_chunk_input("45 мин").unwrap(), 2700);
+        assert_eq!(parse_chunk_input("1.5ч").unwrap(), 5400);
+        assert_eq!(parse_chunk_input("1,5 ч").unwrap(), 5400);
+        assert_eq!(parse_chunk_input("1 ч 30 м").unwrap(), 5400);
+        assert_eq!(parse_chunk_input("1:30").unwrap(), 5400);
+        assert_eq!(parse_chunk_input("1:30:00").unwrap(), 5400);
+        assert_eq!(parse_chunk_input("3600с").unwrap(), 3600);
+        assert_eq!(parse_chunk_input("2h").unwrap(), 7200);
+        assert_eq!(parse_chunk_input("4 ч").unwrap(), 14400);
+
+        assert!(parse_chunk_input("").is_err());
+        assert!(parse_chunk_input("0").is_err());
+        assert!(parse_chunk_input("241").is_err());
+        assert!(parse_chunk_input("15000с").is_err());
+        assert!(parse_chunk_input("5ч").is_err());
+        assert!(parse_chunk_input("abc").is_err());
+        assert!(parse_chunk_input("1:75").is_err());
     }
 }
