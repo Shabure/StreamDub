@@ -1,6 +1,6 @@
 use crate::config::{
     apply_downloads_dir_override, base_dir, collect_diagnostics, format_diagnostics_text,
-    load_config, normalize_route_mode, require_tools, resolve_runtime, save_config,
+    load_config, normalize_route_mode, require_tools, resolve_runtime,
 };
 use crate::events::EventSink;
 use crate::media::{merge_mkvs, parse_time_sec, write_xspf_playlist};
@@ -80,6 +80,10 @@ pub enum Commands {
         delete_orig: bool,
         #[arg(long)]
         no_merge: bool,
+        #[arg(long)]
+        download_only: bool,
+        #[arg(long)]
+        no_direct_raw: bool,
         #[arg(long)]
         route_mode: Option<String>,
         #[arg(long)]
@@ -172,14 +176,13 @@ pub enum Commands {
     },
 }
 
-fn resolve_token(cli_token: Option<String>, cfg_token: &str, base: &std::path::Path, cfg: &mut crate::config::AppConfig) -> String {
+fn resolve_token(cli_token: Option<String>, cfg_token: &str) -> String {
     if let Some(t) = cli_token {
         let tr = t.trim().to_string();
-        if !tr.is_empty() && tr != cfg.yandex_oauth_token {
-            cfg.yandex_oauth_token = tr.clone();
-            let _ = save_config(base, cfg);
+        if !tr.is_empty() {
+            // One-shot CLI token stays strictly in memory; never secretly write to config.json.
+            return tr;
         }
-        return tr;
     }
     if let Ok(env_tok) = env::var("STREAMDUB_YANDEX_TOKEN") {
         if !env_tok.trim().is_empty() {
@@ -201,7 +204,7 @@ pub fn run_cli() -> Result<()> {
         match cli.command {
             Commands::Setup { only, force, json } => {
                 let sink = EventSink::console(json);
-                if let Err(err) = run_setup(&base, &only, force, &sink).await {
+                if let Err(err) = run_setup(&base, &only, force, &sink, None).await {
                     sink.error(err.to_string());
                     return Err(err);
                 }
@@ -227,20 +230,28 @@ pub fn run_cli() -> Result<()> {
                 json,
             } => {
                 let sink = EventSink::console(json);
-                if let Some(d) = downloads_dir {
-                    cfg.downloads_dir = apply_downloads_dir_override(&base, &d)?
-                        .to_string_lossy()
-                        .to_string();
+                let run = async {
+                    if let Some(d) = downloads_dir {
+                        cfg.downloads_dir = apply_downloads_dir_override(&base, &d)?
+                            .to_string_lossy()
+                            .to_string();
+                    }
+                    let rt = resolve_runtime(&base, &cfg);
+                    if !PathBuf::from(url.trim()).is_file() {
+                        require_tools(&rt, &["yt_dlp"])?;
+                    } else {
+                        require_tools(&rt, &["ffprobe"])?;
+                    }
+                    let rm = route_mode.unwrap_or_else(|| cfg.route_mode.clone());
+                    let res = probe_source(&rt, &url, &rm, None).await?;
+                    sink.probe(serde_json::to_value(res)?);
+                    Ok::<(), anyhow::Error>(())
                 }
-                let rt = resolve_runtime(&base, &cfg);
-                if !PathBuf::from(url.trim()).is_file() {
-                    require_tools(&rt, &["yt_dlp"])?;
-                } else {
-                    require_tools(&rt, &["ffprobe"])?;
+                .await;
+                if let Err(err) = run {
+                    sink.error(err.to_string());
+                    return Err(err);
                 }
-                let rm = route_mode.unwrap_or_else(|| cfg.route_mode.clone());
-                let res = probe_source(&rt, &url, &rm, None).await?;
-                sink.probe(serde_json::to_value(res)?);
                 Ok(())
             }
             Commands::Auto {
@@ -256,35 +267,46 @@ pub fn run_cli() -> Result<()> {
                 no_lively,
                 delete_orig,
                 no_merge,
+                download_only,
+                no_direct_raw,
                 route_mode,
                 downloads_dir,
                 json,
             } => {
                 let sink = EventSink::console(json);
-                if let Some(d) = downloads_dir {
-                    cfg.downloads_dir = apply_downloads_dir_override(&base, &d)?
-                        .to_string_lossy()
-                        .to_string();
+                let run = async {
+                    if let Some(d) = downloads_dir {
+                        cfg.downloads_dir = apply_downloads_dir_override(&base, &d)?
+                            .to_string_lossy()
+                            .to_string();
+                    }
+                    let eff_tok = resolve_token(token, &cfg.yandex_oauth_token);
+                    let rt = resolve_runtime(&base, &cfg);
+                    let req = AutoRequest {
+                        url,
+                        quality: quality.unwrap_or(cfg.default_quality),
+                        start,
+                        end,
+                        chunk_sec: chunk_sec.unwrap_or(cfg.cloud_chunk_sec),
+                        workers: workers.unwrap_or(cfg.workers),
+                        src_lang: lang.unwrap_or_else(|| cfg.source_lang.clone()),
+                        dst_lang: reslang.unwrap_or_else(|| cfg.target_lang.clone()),
+                        token: eff_tok,
+                        no_lively,
+                        delete_orig,
+                        merge: !no_merge,
+                        download_only,
+                        force_redownload: false,
+                        force_redub: false,
+                        direct_raw_mode: if no_direct_raw { false } else { cfg.direct_raw_mode },
+                        route_mode: normalize_route_mode(&route_mode.unwrap_or_else(|| cfg.route_mode.clone())),
+                        selected_ranges: None,
+                    };
+                    let _ = run_auto(&rt, &req, &sink, None).await?;
+                    Ok::<(), anyhow::Error>(())
                 }
-                let eff_tok = resolve_token(token, &cfg.yandex_oauth_token.clone(), &base, &mut cfg);
-                let rt = resolve_runtime(&base, &cfg);
-                let req = AutoRequest {
-                    url,
-                    quality: quality.unwrap_or(cfg.default_quality),
-                    start,
-                    end,
-                    chunk_sec: chunk_sec.unwrap_or(cfg.cloud_chunk_sec),
-                    workers: workers.unwrap_or(cfg.workers),
-                    src_lang: lang.unwrap_or_else(|| cfg.source_lang.clone()),
-                    dst_lang: reslang.unwrap_or_else(|| cfg.target_lang.clone()),
-                    token: eff_tok,
-                    no_lively,
-                    delete_orig,
-                    merge: !no_merge,
-                    route_mode: normalize_route_mode(&route_mode.unwrap_or_else(|| cfg.route_mode.clone())),
-                    selected_ranges: None,
-                };
-                if let Err(err) = run_auto(&rt, &req, &sink, None).await {
+                .await;
+                if let Err(err) = run {
                     sink.error(err.to_string());
                     return Err(err);
                 }
@@ -305,40 +327,49 @@ pub fn run_cli() -> Result<()> {
                 json,
             } => {
                 let sink = EventSink::console(json);
-                if let Some(d) = downloads_dir {
-                    cfg.downloads_dir = apply_downloads_dir_override(&base, &d)?
-                        .to_string_lossy()
-                        .to_string();
+                let run = async {
+                    if let Some(d) = downloads_dir {
+                        cfg.downloads_dir = apply_downloads_dir_override(&base, &d)?
+                            .to_string_lossy()
+                            .to_string();
+                    }
+                    let rt = resolve_runtime(&base, &cfg);
+                    let s_sec = parse_time_sec(&start)?.unwrap_or(0.0);
+                    let e_sec = parse_time_sec(&end)?;
+                    let wd = workdir.map(PathBuf::from);
+                    let rm = normalize_route_mode(&route_mode.unwrap_or_else(|| cfg.route_mode.clone()));
+                    let out_dir = download_range_workdir(
+                        &rt,
+                        &url,
+                        quality.unwrap_or(cfg.default_quality),
+                        s_sec,
+                        e_sec,
+                        chunk_sec.unwrap_or(cfg.cloud_chunk_sec),
+                        workers.unwrap_or(cfg.workers),
+                        wd.as_deref(),
+                        keep_cache,
+                        force,
+                        &rm,
+                        cfg.direct_raw_mode,
+                        None,
+                        &sink,
+                        0.0,
+                        100.0,
+                        "",
+                        None,
+                    )
+                    .await?;
+                    sink.done(json!({
+                        "message": "Download complete",
+                        "workdir": out_dir.to_string_lossy().to_string()
+                    }));
+                    Ok::<(), anyhow::Error>(())
                 }
-                let rt = resolve_runtime(&base, &cfg);
-                let s_sec = parse_time_sec(&start)?.unwrap_or(0.0);
-                let e_sec = parse_time_sec(&end)?;
-                let wd = workdir.map(PathBuf::from);
-                let rm = normalize_route_mode(&route_mode.unwrap_or_else(|| cfg.route_mode.clone()));
-                let out_dir = download_range_workdir(
-                    &rt,
-                    &url,
-                    quality.unwrap_or(cfg.default_quality),
-                    s_sec,
-                    e_sec,
-                    chunk_sec.unwrap_or(cfg.cloud_chunk_sec),
-                    workers.unwrap_or(cfg.workers),
-                    wd.as_deref(),
-                    keep_cache,
-                    force,
-                    &rm,
-                    None,
-                    &sink,
-                    0.0,
-                    100.0,
-                    "",
-                    None,
-                )
-                .await?;
-                sink.done(json!({
-                    "message": "Download complete",
-                    "workdir": out_dir.to_string_lossy().to_string()
-                }));
+                .await;
+                if let Err(err) = run {
+                    sink.error(err.to_string());
+                    return Err(err);
+                }
                 Ok(())
             }
             Commands::PrepLocal {
@@ -349,26 +380,34 @@ pub fn run_cli() -> Result<()> {
                 json,
             } => {
                 let sink = EventSink::console(json);
-                if let Some(d) = downloads_dir {
-                    cfg.downloads_dir = apply_downloads_dir_override(&base, &d)?
-                        .to_string_lossy()
-                        .to_string();
+                let run = async {
+                    if let Some(d) = downloads_dir {
+                        cfg.downloads_dir = apply_downloads_dir_override(&base, &d)?
+                            .to_string_lossy()
+                            .to_string();
+                    }
+                    let rt = resolve_runtime(&base, &cfg);
+                    let wd = workdir.map(PathBuf::from);
+                    let out_dir = prep_local_workdir(
+                        &rt,
+                        PathBuf::from(&file).as_path(),
+                        chunk_sec.unwrap_or(cfg.cloud_chunk_sec),
+                        wd.as_deref(),
+                        &sink,
+                        None,
+                    )
+                    .await?;
+                    sink.done(json!({
+                        "message": "Local preparation complete",
+                        "workdir": out_dir.to_string_lossy().to_string()
+                    }));
+                    Ok::<(), anyhow::Error>(())
                 }
-                let rt = resolve_runtime(&base, &cfg);
-                let wd = workdir.map(PathBuf::from);
-                let out_dir = prep_local_workdir(
-                    &rt,
-                    PathBuf::from(&file).as_path(),
-                    chunk_sec.unwrap_or(cfg.cloud_chunk_sec),
-                    wd.as_deref(),
-                    &sink,
-                    None,
-                )
-                .await?;
-                sink.done(json!({
-                    "message": "Local preparation complete",
-                    "workdir": out_dir.to_string_lossy().to_string()
-                }));
+                .await;
+                if let Err(err) = run {
+                    sink.error(err.to_string());
+                    return Err(err);
+                }
                 Ok(())
             }
             Commands::Dub {
@@ -385,34 +424,42 @@ pub fn run_cli() -> Result<()> {
                 json,
             } => {
                 let sink = EventSink::console(json);
-                let eff_tok = resolve_token(token, &cfg.yandex_oauth_token.clone(), &base, &mut cfg);
-                let rt = resolve_runtime(&base, &cfg);
-                let opts = DubOptions {
-                    urls,
-                    local_mp3s: local_mp3.map(|v| v.into_iter().map(PathBuf::from).collect()),
-                    token: eff_tok,
-                    src_lang: lang.unwrap_or_else(|| cfg.source_lang.clone()),
-                    dst_lang: reslang.unwrap_or_else(|| cfg.target_lang.clone()),
-                    no_lively,
-                    retranslate,
-                    delete_orig,
-                    auto_upload,
-                };
-                let final_mkv = dub_workdir(
-                    &rt,
-                    PathBuf::from(&workdir).as_path(),
-                    &opts,
-                    &sink,
-                    0.0,
-                    100.0,
-                    "",
-                    None,
-                )
-                .await?;
-                sink.done(json!({
-                    "message": "Dubbing complete",
-                    "output": final_mkv.to_string_lossy().to_string()
-                }));
+                let run = async {
+                    let eff_tok = resolve_token(token, &cfg.yandex_oauth_token);
+                    let rt = resolve_runtime(&base, &cfg);
+                    let opts = DubOptions {
+                        urls,
+                        local_mp3s: local_mp3.map(|v| v.into_iter().map(PathBuf::from).collect()),
+                        token: eff_tok,
+                        src_lang: lang.unwrap_or_else(|| cfg.source_lang.clone()),
+                        dst_lang: reslang.unwrap_or_else(|| cfg.target_lang.clone()),
+                        no_lively,
+                        retranslate,
+                        delete_orig,
+                        auto_upload,
+                    };
+                    let final_mkv = dub_workdir(
+                        &rt,
+                        PathBuf::from(&workdir).as_path(),
+                        &opts,
+                        &sink,
+                        0.0,
+                        100.0,
+                        "",
+                        None,
+                    )
+                    .await?;
+                    sink.done(json!({
+                        "message": "Dubbing complete",
+                        "output": final_mkv.to_string_lossy().to_string()
+                    }));
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(err) = run {
+                    sink.error(err.to_string());
+                    return Err(err);
+                }
                 Ok(())
             }
             Commands::Merge {
@@ -422,30 +469,38 @@ pub fn run_cli() -> Result<()> {
                 inputs,
             } => {
                 let sink = EventSink::console(json);
-                let rt = resolve_runtime(&base, &cfg);
-                let in_paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
-                if playlist_only {
-                    let out = write_xspf_playlist(&in_paths, PathBuf::from(&output).as_path(), "")?;
-                    sink.done(json!({
-                        "message": "XSPF playlist created",
-                        "output": out.to_string_lossy().to_string()
-                    }));
-                } else {
-                    require_tools(&rt, &["ffmpeg", "ffprobe"])?;
-                    let out = merge_mkvs(
-                        &rt,
-                        &in_paths,
-                        PathBuf::from(&output).as_path(),
-                        &cfg.source_lang,
-                        &cfg.target_lang,
-                        &sink,
-                        None,
-                    )
-                    .await?;
-                    sink.done(json!({
-                        "message": "Merge complete",
-                        "output": out.to_string_lossy().to_string()
-                    }));
+                let run = async {
+                    let rt = resolve_runtime(&base, &cfg);
+                    let in_paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
+                    if playlist_only {
+                        let out = write_xspf_playlist(&in_paths, PathBuf::from(&output).as_path(), "")?;
+                        sink.done(json!({
+                            "message": "XSPF playlist created",
+                            "output": out.to_string_lossy().to_string()
+                        }));
+                    } else {
+                        require_tools(&rt, &["ffmpeg", "ffprobe"])?;
+                        let out = merge_mkvs(
+                            &rt,
+                            &in_paths,
+                            PathBuf::from(&output).as_path(),
+                            &cfg.source_lang,
+                            &cfg.target_lang,
+                            &sink,
+                            None,
+                        )
+                        .await?;
+                        sink.done(json!({
+                            "message": "Merge complete",
+                            "output": out.to_string_lossy().to_string()
+                        }));
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(err) = run {
+                    sink.error(err.to_string());
+                    return Err(err);
                 }
                 Ok(())
             }

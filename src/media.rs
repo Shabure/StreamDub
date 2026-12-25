@@ -1,6 +1,6 @@
 use crate::config::ResolvedRuntime;
 use crate::events::EventSink;
-use crate::proc_job::{new_hidden_command, run_cmd_checked, JobGuard};
+use crate::proc_job::{run_cmd_checked, spawn_streaming_in_job};
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -8,25 +8,37 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const MAX_VOT_CHUNK_SEC: f64 = 14400.0;
 pub const TAIL_GOP_ABSORB_SEC: f64 = 5.0;
 
-pub const ADAPTIVE_DUCKING_FILTER: &str =
-    "[0:a:0]aresample=44100:async=1:first_pts=0,aformat=channel_layouts=stereo,asplit=2[bg_a][bg_b];\
+fn build_adaptive_ducking_filter(bg_sync: Option<crate::vod_engine::RawAudioSync>, total_orig_dur: f64) -> String {
+    let mut bg_chain = String::new();
+    if let Some(s) = bg_sync {
+        if s.a_delay >= 0.05 {
+            let ms = (s.a_delay * 1000.0).round() as u64;
+            bg_chain.push_str(&format!("adelay={ms}:all=1,"));
+        }
+    }
+    let trim_dur = bg_sync
+        .and_then(|s| s.trim_dur)
+        .map(|t| t.min(total_orig_dur.max(1.0)))
+        .unwrap_or(total_orig_dur.max(1.0));
+    format!(
+        "[0:a:0]{bg_chain}aresample=44100:async=1:first_pts=0,atrim=0:{trim_dur:.3},asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo,asplit=2[bg_a][bg_b];\
 [bg_a]volume=0.30[bg_floor];\
 [bg_b]volume=0.70[bg_top];\
 [1:a:0]aresample=44100:async=1:first_pts=0,aformat=channel_layouts=stereo,asplit=2[vo_sc][vo_mix];\
 [bg_top][vo_sc]sidechaincompress=threshold=0.012:ratio=20:attack=30:release=320:knee=2.5:level_sc=8[bg_top_d];\
 [bg_floor][bg_top_d]amix=inputs=2:duration=first:normalize=0[bg_final];\
 [bg_final][vo_mix]amix=inputs=2:duration=first:normalize=0,\
-alimiter=limit=0.95:attack=5:release=50:level=disabled[out]";
+alimiter=limit=0.95:attack=5:release=50:level=disabled[out]"
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChunkSpan {
@@ -268,13 +280,66 @@ pub fn compute_chunk_spans(total_dur: f64, chunk_sec: u32) -> Vec<ChunkSpan> {
     out
 }
 
+pub fn strip_part_suffix(stem: &str) -> String {
+    static RE_PART_TAIL: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PART_TAIL.get_or_init(|| Regex::new(r"_part\d+(?:_RU)?$").unwrap());
+    let cleaned = re.replace(stem, "").to_string();
+    if let Some(s) = cleaned.strip_suffix("_RU") {
+        s.to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn format_concat_path(p: &Path) -> String {
+    let raw = p.to_string_lossy().to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/").replace('\'', "'\\''")
+}
+
+struct TempFilesGuard {
+    paths: Vec<PathBuf>,
+    active: bool,
+}
+
+impl TempFilesGuard {
+    fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            active: true,
+        }
+    }
+    fn track(&mut self, p: PathBuf) {
+        self.paths.push(p);
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        if self.active {
+            for p in &self.paths {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
 pub fn temp_output_path(path: &Path) -> PathBuf {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output.tmp");
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("tmp");
-    path.with_file_name(format!(".{name}.{}.tmp.{ext}", std::process::id()))
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{}.{ns}.{seq}.tmp.{ext}", std::process::id()))
 }
 
 pub async fn ffprobe_info(rt: &ResolvedRuntime, media_path: &Path) -> Result<Value> {
@@ -358,20 +423,25 @@ pub async fn slice_audio_stub(
     audio_path: &Path,
     start_s: f64,
     stub_dur: f64,
+    a_delay_sec: f64,
     out_path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     let ffmpeg = rt.ffmpeg.as_ref().context("ffmpeg not found")?;
     let tmp = temp_output_path(out_path);
-    let args = vec![
+    let eff_start = (start_s - a_delay_sec.max(0.0)).max(0.0);
+    let lead_pad = (a_delay_sec.max(0.0) - start_s).max(0.0);
+    let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
-        "-ss".to_string(),
-        format!("{:.3}", start_s.max(0.0)),
-        "-t".to_string(),
-        format!("{:.3}", stub_dur.max(0.1)),
+    ];
+    if eff_start > 0.001 {
+        args.push("-ss".to_string());
+        args.push(format!("{eff_start:.3}"));
+    }
+    args.extend([
         "-vn".to_string(),
         "-sn".to_string(),
         "-dn".to_string(),
@@ -385,6 +455,15 @@ pub async fn slice_audio_stub(
         "1:v:0".to_string(),
         "-map".to_string(),
         "0:a:0".to_string(),
+    ]);
+    if lead_pad >= 0.05 {
+        let ms = (lead_pad * 1000.0).round() as u64;
+        args.push("-af".to_string());
+        args.push(format!("adelay={ms}:all=1"));
+    }
+    args.extend([
+        "-t".to_string(),
+        format!("{:.3}", stub_dur.max(0.1)),
         "-c:v".to_string(),
         "libx264".to_string(),
         "-preset".to_string(),
@@ -405,22 +484,20 @@ pub async fn slice_audio_stub(
         "+faststart".to_string(),
         "-shortest".to_string(),
         tmp.to_string_lossy().to_string(),
-    ];
+    ]);
     let res = run_cmd_checked(ffmpeg, &args, Duration::from_secs(1800), cancel, true).await;
     if let Err(err) = res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    if out_path.exists() {
-        let _ = fs::remove_file(out_path);
-    }
-    fs::rename(&tmp, out_path)?;
+    crate::config::atomic_replace_file(&tmp, out_path)?;
     Ok(())
 }
 
 pub async fn mix_adaptive_audio(
     rt: &ResolvedRuntime,
     bg_media: &Path,
+    bg_sync: Option<crate::vod_engine::RawAudioSync>,
     dub_parts: &[(ChunkSpan, PathBuf)],
     total_orig_dur: f64,
     mixed_m4a: &Path,
@@ -435,11 +512,24 @@ pub async fn mix_adaptive_audio(
     let tmp_mixed = temp_output_path(mixed_m4a);
     let dub_parts_dir = work_dir.join("dub_parts");
     fs::create_dir_all(&dub_parts_dir)?;
+    let mut temp_guard = TempFilesGuard::new();
+    temp_guard.track(tmp_mixed.clone());
 
     let (vo_input_path, filter_str) = if dub_parts.len() == 1 {
         let dur_exact = dub_parts[0].0.duration_sec;
+        let mut bg_chain = String::new();
+        if let Some(s) = bg_sync {
+            if s.a_delay >= 0.05 {
+                let ms = (s.a_delay * 1000.0).round() as u64;
+                bg_chain.push_str(&format!("adelay={ms}:all=1,"));
+            }
+        }
+        let bg_trim = bg_sync
+            .and_then(|s| s.trim_dur)
+            .map(|t| t.min(total_orig_dur.max(1.0)))
+            .unwrap_or(total_orig_dur.max(1.0));
         let flt = format!(
-            "[0:a:0]aresample=44100:async=1:first_pts=0,aformat=channel_layouts=stereo,asplit=2[bg_a][bg_b];\
+            "[0:a:0]{bg_chain}aresample=44100:async=1:first_pts=0,atrim=0:{bg_trim:.3},asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo,asplit=2[bg_a][bg_b];\
 [bg_a]volume=0.30[bg_floor];\
 [bg_b]volume=0.70[bg_top];\
 [1:a:0]aresample=44100:async=1:first_pts=0,aformat=channel_layouts=stereo,apad=whole_dur={dur_exact:.3},atrim=0:{dur_exact:.3},asplit=2[vo_sc][vo_mix];\
@@ -458,6 +548,8 @@ alimiter=limit=0.95:attack=5:release=50:level=disabled[out]"
             }
             let wav_path = dub_parts_dir.join(format!("aligned_{:02}.wav", sp.index));
             let tmp_wav = temp_output_path(&wav_path);
+            temp_guard.track(wav_path.clone());
+            temp_guard.track(tmp_wav.clone());
             let dur_exact = sp.duration_sec;
             sink.progress(
                 "mix",
@@ -484,26 +576,25 @@ alimiter=limit=0.95:attack=5:release=50:level=disabled[out]"
             ];
             let r = run_cmd_checked(ffmpeg, &args, Duration::from_secs(1800), cancel, true).await;
             if let Err(err) = r {
-                let _ = fs::remove_file(&tmp_wav);
                 return Err(err);
             }
-            if wav_path.exists() {
-                let _ = fs::remove_file(&wav_path);
-            }
-            fs::rename(&tmp_wav, &wav_path)?;
+            crate::config::atomic_replace_file(&tmp_wav, &wav_path)?;
             aligned_wavs.push(wav_path);
         }
 
         let concat_txt = dub_parts_dir.join("concat_wavs.txt");
+        temp_guard.track(concat_txt.clone());
         let mut f = File::create(&concat_txt)?;
         for w in &aligned_wavs {
-            let safe_w = w.to_string_lossy().replace('\'', "'\\''");
+            let safe_w = format_concat_path(w);
             writeln!(f, "file '{safe_w}'")?;
         }
         f.flush()?;
 
         let full_vo_wav = dub_parts_dir.join("full_vo.wav");
         let tmp_full = temp_output_path(&full_vo_wav);
+        temp_guard.track(full_vo_wav.clone());
+        temp_guard.track(tmp_full.clone());
         let concat_args = vec![
             "-y".to_string(),
             "-hide_banner".to_string(),
@@ -522,52 +613,54 @@ alimiter=limit=0.95:attack=5:release=50:level=disabled[out]"
             tmp_full.to_string_lossy().to_string(),
         ];
         if let Err(err) = run_cmd_checked(ffmpeg, &concat_args, Duration::from_secs(1800), cancel, true).await {
-            let _ = fs::remove_file(&tmp_full);
             return Err(err);
         }
-        if full_vo_wav.exists() {
-            let _ = fs::remove_file(&full_vo_wav);
-        }
-        fs::rename(&tmp_full, &full_vo_wav)?;
+        crate::config::atomic_replace_file(&tmp_full, &full_vo_wav)?;
         sink.info("Mixing multi-chunk adaptive ducking track (30% -> 100%)...");
-        (full_vo_wav, ADAPTIVE_DUCKING_FILTER.to_string())
+        (full_vo_wav, build_adaptive_ducking_filter(bg_sync, total_orig_dur))
     };
 
-    let mut cmd = new_hidden_command(ffmpeg, true);
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-progress",
-        "pipe:1",
-        "-nostats",
-        "-vn",
-        "-sn",
-        "-dn",
-        "-i",
-    ])
-    .arg(bg_media)
-    .arg("-i")
-    .arg(&vo_input_path)
-    .args(["-filter_complex", &filter_str, "-map", "[out]", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
-    .arg(&tmp_mixed)
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
-
-    let mut child = cmd.spawn().context("spawn ffmpeg mix")?;
-    let job = JobGuard::new();
-    if let Some(ref j) = job {
-        j.assign_child(&child);
+    let mut mix_args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-nostats".to_string(),
+        "-vn".to_string(),
+        "-sn".to_string(),
+        "-dn".to_string(),
+    ];
+    if let Some(s) = bg_sync {
+        if s.a_seek >= 0.05 {
+            mix_args.push("-ss".to_string());
+            mix_args.push(format!("{:.3}", s.a_seek));
+        }
     }
-    let stdout_pipe = child.stdout.take().context("ffmpeg stdout")?;
-    let stderr_pipe = child.stderr.take().context("ffmpeg stderr")?;
+    mix_args.extend([
+        "-i".to_string(),
+        bg_media.to_string_lossy().to_string(),
+        "-i".to_string(),
+        vo_input_path.to_string_lossy().to_string(),
+        "-filter_complex".to_string(),
+        filter_str,
+        "-map".to_string(),
+        "[out]".to_string(),
+        "-vn".to_string(),
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-b:a".to_string(),
+        "192k".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        tmp_mixed.to_string_lossy().to_string(),
+    ]);
+    let (mut child, mut out_rx, mut err_rx) = spawn_streaming_in_job(ffmpeg, &mix_args, true)
+        .context("spawn ffmpeg mix")?;
     let err_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr_pipe).lines();
         let mut tail = Vec::new();
-        while let Ok(Some(ln)) = lines.next_line().await {
+        while let Some(ln) = err_rx.recv().await {
             tail.push(ln);
             if tail.len() > 60 {
                 tail.remove(0);
@@ -576,29 +669,52 @@ alimiter=limit=0.95:attack=5:release=50:level=disabled[out]"
         tail.join("\n")
     });
 
-    let mut reader = BufReader::new(stdout_pipe).lines();
+    let mix_start = Instant::now();
+    let mut last_progress = Instant::now();
+    let max_idle = Duration::from_secs(300);
+    let max_total = Duration::from_secs(((total_orig_dur * 2.0).max(1800.0)).min(14400.0) as u64);
     let mut last_emit = Instant::now() - Duration::from_secs(10);
-    while let Ok(Some(ln)) = reader.next_line().await {
-        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
-            if let Some(ref j) = job {
-                j.terminate();
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                    child.terminate();
+                    err_task.abort();
+                    bail!("Mix cancelled by user");
+                }
+                if last_progress.elapsed() > max_idle {
+                    child.terminate();
+                    err_task.abort();
+                    bail!("ffmpeg mix stalled (no progress for {}s)", max_idle.as_secs());
+                }
+                if mix_start.elapsed() > max_total {
+                    child.terminate();
+                    err_task.abort();
+                    bail!("ffmpeg mix exceeded total timeout ({}s)", max_total.as_secs());
+                }
             }
-            let _ = child.kill().await;
-            let _ = fs::remove_file(&tmp_mixed);
-            bail!("Mix cancelled by user");
-        }
-        if let Some(us_str) = ln.strip_prefix("out_time_us=") {
-            if let Ok(us) = us_str.trim().parse::<f64>() {
-                let pct = ((us / 1e6) / total_orig_dur.max(1.0) * 100.0).clamp(0.0, 100.0);
-                if last_emit.elapsed() >= Duration::from_millis(600) {
-                    last_emit = Instant::now();
-                    sink.progress(
-                        "mix",
-                        pct,
-                        format!("Ducking mix 30%/100%: {pct:.1}%"),
-                        Some(stage_base_pct + stage_span_pct * (0.75 + 0.18 * pct / 100.0)),
-                        Some(format!("{overall_label}Mixing audio {pct:.0}%")),
-                    );
+            line_opt = out_rx.recv() => {
+                match line_opt {
+                    Some(ln) => {
+                        last_progress = Instant::now();
+                        if let Some(us_str) = ln.strip_prefix("out_time_us=") {
+                            if let Ok(us) = us_str.trim().parse::<f64>() {
+                                let pct = ((us / 1e6) / total_orig_dur.max(1.0) * 100.0).clamp(0.0, 100.0);
+                                if last_emit.elapsed() >= Duration::from_millis(600) {
+                                    last_emit = Instant::now();
+                                    sink.progress(
+                                        "mix",
+                                        pct,
+                                        format!("Ducking mix 30%/100%: {pct:.1}%"),
+                                        Some(stage_base_pct + stage_span_pct * (0.75 + 0.18 * pct / 100.0)),
+                                        Some(format!("{overall_label}Mixing audio {pct:.0}%")),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    None => break,
                 }
             }
         }
@@ -606,14 +722,19 @@ alimiter=limit=0.95:attack=5:release=50:level=disabled[out]"
 
     let status = child.wait().await?;
     let err_tail = err_task.await.unwrap_or_default();
-    if !status.success() {
-        let _ = fs::remove_file(&tmp_mixed);
-        bail!("ffmpeg mix failed ({}): {}", status, err_tail);
+    if status != 0 {
+        bail!("ffmpeg mix failed (exit {status}): {err_tail}");
     }
-    if mixed_m4a.exists() {
-        let _ = fs::remove_file(mixed_m4a);
+    crate::config::atomic_replace_file(&tmp_mixed, mixed_m4a)?;
+    temp_guard.disarm();
+    // Always remove intermediate multi-chunk WAVs right after success as well.
+    if dub_parts.len() > 1 {
+        for p in &temp_guard.paths {
+            if p != &tmp_mixed {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
-    fs::rename(&tmp_mixed, mixed_m4a)?;
     Ok(())
 }
 
@@ -688,10 +809,7 @@ pub async fn mux_dual_track_mkv(
             out_mkv.display()
         );
     }
-    if out_mkv.exists() {
-        let _ = fs::remove_file(out_mkv);
-    }
-    fs::rename(&tmp_final, out_mkv)?;
+    crate::config::atomic_replace_file(&tmp_final, out_mkv)?;
     Ok((dur, streams))
 }
 
@@ -829,7 +947,7 @@ pub async fn merge_mkvs(
         {
             let mut f = File::create(&list_file)?;
             for p in inputs {
-                let safe_p = p.to_string_lossy().replace('\'', "'\\''");
+                let safe_p = format_concat_path(p);
                 writeln!(f, "file '{safe_p}'")?;
             }
             f.flush()?;
@@ -989,10 +1107,7 @@ pub async fn merge_mkvs(
             sig.sum_duration
         );
     }
-    if out_res.exists() {
-        let _ = fs::remove_file(&out_res);
-    }
-    fs::rename(&tmp_out, &out_res)?;
+    crate::config::atomic_replace_file(&tmp_out, &out_res)?;
     sink.info(format!(
         "[DONE] Merged {} parts -> {} ({dur:.2}s, {out_streams} streams)",
         inputs.len(),
@@ -1077,16 +1192,21 @@ pub fn write_xspf_playlist(parts: &[PathBuf], out_path: &Path, title: &str) -> R
     let xml = build_xspf_xml(parts, eff_title)?;
     let tmp = temp_output_path(&out_res);
     fs::write(&tmp, xml.as_bytes())?;
-    if out_res.exists() {
-        let _ = fs::remove_file(&out_res);
-    }
-    fs::rename(&tmp, &out_res)?;
+    crate::config::atomic_replace_file(&tmp, &out_res)?;
     Ok(out_res)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_output_path_is_unique_within_same_pid() {
+        let base = Path::new("M:/tmp/dub_src_01.mp4");
+        let a = temp_output_path(base);
+        let b = temp_output_path(base);
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn compute_chunk_spans_respects_cap_and_tail_absorb() {
@@ -1164,6 +1284,20 @@ mod tests {
         assert!(xml.contains("Rock &amp; Roll &lt;Part 1&gt; &quot;RU&quot;.mkv"));
         assert!(xml.contains("Part &apos;2&apos;.mkv"));
         assert!(xml.contains("file:///"));
+    }
+
+    #[test]
+    fn strip_part_suffix_preserves_inner_part_text() {
+        assert_eq!(strip_part_suffix("stream_part_one_part1_RU"), "stream_part_one");
+        assert_eq!(strip_part_suffix("my_part2_title_part3_RU"), "my_part2_title");
+        assert_eq!(strip_part_suffix("solo_RU"), "solo");
+        assert_eq!(strip_part_suffix("foo_part2"), "foo");
+    }
+
+    #[test]
+    fn format_concat_path_normalizes_windows_prefix_and_quotes() {
+        let p = Path::new(r"\\?\M:\dir\it's here\a.wav");
+        assert_eq!(format_concat_path(p), "M:/dir/it'\\''s here/a.wav");
     }
 
     #[test]

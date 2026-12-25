@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub yt_cookies_file: String,
     pub yt_cookies_browser: String,
     pub route_mode: String,
+    pub direct_raw_mode: bool,
+    pub theme_mode: String,
 }
 
 impl Default for AppConfig {
@@ -47,6 +49,8 @@ impl Default for AppConfig {
             yt_cookies_file: "cookies.txt".to_string(),
             yt_cookies_browser: String::new(),
             route_mode: "auto".to_string(),
+            direct_raw_mode: true,
+            theme_mode: "auto".to_string(),
         }
     }
 }
@@ -179,27 +183,114 @@ pub fn load_config(base: &Path) -> AppConfig {
     }
 }
 
+struct ConfigLockGuard {
+    file: Option<fs::File>,
+    path: PathBuf,
+}
+
+impl Drop for ConfigLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_config_lock(lock_path: &Path) -> Result<ConfigLockGuard> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match fs::OpenOptions::new().write(true).create_new(true).open(lock_path) {
+            Ok(f) => {
+                return Ok(ConfigLockGuard {
+                    file: Some(f),
+                    path: lock_path.to_path_buf(),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(lock_path) {
+                    if let Ok(mod_t) = meta.modified() {
+                        if mod_t.elapsed().map(|d| d.as_secs() > 15).unwrap_or(false) {
+                            let _ = fs::remove_file(lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    bail!("Timed out waiting for config lock: {}", lock_path.display());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => return Err(err).with_context(|| format!("lock {}", lock_path.display())),
+        }
+    }
+}
+
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let sw: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dw: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                sw.as_ptr(),
+                dw.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_file(src);
+            return Err(err).with_context(|| format!("MoveFileExW {} -> {}", src.display(), dst.display()));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(src, dst) {
+            let _ = fs::remove_file(src);
+            return Err(err).with_context(|| format!("replace {}", dst.display()));
+        }
+        Ok(())
+    }
+}
+
 pub fn save_config(base: &Path, cfg: &AppConfig) -> Result<()> {
+    use std::io::Write;
     let p = config_path(base);
+    fs::create_dir_all(base)?;
+    let lock_path = base.join(".config.json.lock");
+    let _lock = acquire_config_lock(&lock_path)?;
     if p.is_file() {
         if let Ok(raw) = fs::read_to_string(&p) {
-            if serde_json::from_str::<serde_json::Value>(&raw)
+            if !serde_json::from_str::<serde_json::Value>(&raw)
                 .map(|v| v.is_object())
                 .unwrap_or(false)
-                == false
             {
                 bail!("Refusing to overwrite corrupted config.json; inspect config.json.corrupt");
             }
         }
     }
     let payload = serde_json::to_string_pretty(cfg)? + "\n";
-    let tmp = base.join(format!(".config.json.{}.tmp", std::process::id()));
-    fs::write(&tmp, payload.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
-    if let Err(err) = fs::rename(&tmp, &p) {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = base.join(format!(".config.json.{}.{ns}.tmp", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut f = fs::File::create(&tmp).with_context(|| format!("write {}", tmp.display()))?;
+        f.write_all(payload.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("replace {}", p.display()));
+        return Err(err);
     }
-    Ok(())
+    atomic_replace_file(&tmp, &p)
 }
 
 pub fn redact_secret(text: &str, secret: &str) -> String {
@@ -486,6 +577,59 @@ pub fn resolve_runtime(base: &Path, cfg: &AppConfig) -> ResolvedRuntime {
             hit
         });
 
+#[cfg(windows)]
+fn read_vlc_registry_dir() -> Option<PathBuf> {
+    use std::ffi::c_void;
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const HKEY_CURRENT_USER: isize = -2147483647;
+    const KEY_READ: u32 = 0x20019;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(hkey: isize, sub: *const u16, opts: u32, sam: u32, out: *mut isize) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            val: *const u16,
+            res: *mut c_void,
+            ty: *mut u32,
+            data: *mut u8,
+            cb: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+    let sub: Vec<u16> = "SOFTWARE\\VideoLAN\\VLC\0".encode_utf16().collect();
+    let val: Vec<u16> = "InstallDir\0".encode_utf16().collect();
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut hk: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut hk) };
+        if rc == 0 && hk != 0 {
+            let mut buf = [0u16; 520];
+            let mut cb = (buf.len() * 2) as u32;
+            let mut ty = 0u32;
+            let qrc = unsafe {
+                RegQueryValueExW(
+                    hk,
+                    val.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut cb,
+                )
+            };
+            unsafe { RegCloseKey(hk) };
+            if qrc == 0 && (ty == 1 || ty == 2) && cb >= 2 {
+                let len = (cb as usize / 2).min(buf.len());
+                let end = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+                let dir = String::from_utf16_lossy(&buf[..end]);
+                let p = PathBuf::from(dir).join("vlc.exe");
+                if p.is_file() {
+                    return Some(p.canonicalize().unwrap_or(p));
+                }
+            }
+        }
+    }
+    None
+}
+
     let vlc = resolve_configured_file(base, &cfg.vlc)
         .or_else(|| which_exe("vlc"))
         .or_else(|| {
@@ -496,7 +640,16 @@ pub fn resolve_runtime(base: &Path, cfg: &AppConfig) -> ResolvedRuntime {
                         cands.push(PathBuf::from(val).join("VideoLAN").join("VLC").join("vlc.exe"));
                     }
                 }
-                first_existing_file(cands)
+                first_existing_file(cands).or_else(|| {
+                    #[cfg(windows)]
+                    {
+                        read_vlc_registry_dir()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        None
+                    }
+                })
             } else if cfg!(target_os = "macos") {
                 first_existing_file(vec![PathBuf::from(
                     "/Applications/VLC.app/Contents/MacOS/VLC",
@@ -540,6 +693,20 @@ fn resolve_js_runtime(base: &Path, cfg: &AppConfig) -> (Option<String>, Option<P
     }
     if let Some(p) = which_exe("node") {
         return (Some(format!("node:{}", p.display())), Some(p));
+    }
+    if cfg!(windows) {
+        let mut node_cands = Vec::new();
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(val) = env::var(var) {
+                node_cands.push(PathBuf::from(val).join("nodejs").join("node.exe"));
+            }
+        }
+        if let Ok(la) = env::var("LOCALAPPDATA") {
+            node_cands.push(PathBuf::from(la).join("Programs").join("nodejs").join("node.exe"));
+        }
+        if let Some(p) = first_existing_file(node_cands) {
+            return (Some(format!("node:{}", p.display())), Some(p));
+        }
     }
     for rt in ["deno", "bun"] {
         if let Some(p) = first_existing_file(vec![bdir.join(exe_name(rt))]) {
@@ -668,8 +835,32 @@ pub fn free_disk_gb(path: &Path) -> f64 {
 }
 
 #[cfg(not(windows))]
-pub fn free_disk_gb(_path: &Path) -> f64 {
-    0.0
+pub fn free_disk_gb(path: &Path) -> f64 {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if let Some(parent) = probe.parent() {
+            probe = parent.to_path_buf();
+        } else {
+            break;
+        }
+    }
+    let Ok(out) = std::process::Command::new("df")
+        .args(["-Pk", &probe.to_string_lossy()])
+        .output()
+    else {
+        return 0.0;
+    };
+    if !out.status.success() {
+        return 0.0;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let kb = txt
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split_whitespace().nth(3))
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    ((kb / (1024.0 * 1024.0)) * 100.0).round() / 100.0
 }
 
 pub fn collect_diagnostics(rt: &ResolvedRuntime) -> Diagnostics {
@@ -779,8 +970,8 @@ pub fn resolve_safe_child(parent: &Path, raw: &str, fallback: &str) -> Result<Pa
     let trimmed = raw.trim();
     let use_raw = if trimmed.is_empty() { fallback } else { trimmed };
     let norm = use_raw.replace('\\', "/");
-    if norm.starts_with('/') || (norm.len() >= 2 && norm.as_bytes()[1] == b':') {
-        bail!("Unsafe absolute path in manifest: {use_raw}");
+    if norm.starts_with('/') || norm.contains(':') {
+        bail!("Unsafe path or NTFS ADS rejected in manifest: {use_raw}");
     }
     let p = Path::new(&norm);
     for comp in p.components() {
@@ -842,5 +1033,32 @@ mod tests {
         assert!(resolve_safe_child(base, "upload_to_cloud/dub_src_01.mp4", "x").is_ok());
         assert!(resolve_safe_child(base, "../secret.txt", "x").is_err());
         assert!(resolve_safe_child(base, "C:/Windows/System32/cmd.exe", "x").is_err());
+        assert!(resolve_safe_child(base, "video.mkv:evil_stream", "x").is_err());
+        assert!(resolve_safe_child(base, "C:relative.mkv", "x").is_err());
+    }
+
+    #[test]
+    fn save_config_back_to_back_releases_lock_immediately() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sd_cfg_lock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let lock_path = tmp.join(".config.json.lock");
+        let t0 = std::time::Instant::now();
+        let cfg1 = AppConfig { default_quality: 720, ..AppConfig::default() };
+        save_config(&tmp, &cfg1).unwrap();
+        assert!(!lock_path.exists(), "lock file leaked after first save_config");
+        let cfg2 = AppConfig { default_quality: 1080, ..AppConfig::default() };
+        save_config(&tmp, &cfg2).unwrap();
+        assert!(!lock_path.exists(), "lock file leaked after second save_config");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(load_config(&tmp).default_quality, 1080);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -16,6 +16,7 @@ pub enum UiEvent {
         overall_detail: Option<String>,
     },
     Probe(Value),
+    MergeReady(Value),
     Done(Value),
     Error(String),
     SetupDone {
@@ -78,6 +79,7 @@ impl EventListener for ConsoleEmitter {
                     v
                 }
                 UiEvent::Probe(payload) => json!({"event": "probe", "data": payload}),
+                UiEvent::MergeReady(payload) => json!({"event": "merge_ready", "data": payload}),
                 UiEvent::Done(payload) => json!({"event": "done", "data": payload}),
                 UiEvent::Error(message) => json!({"event": "error", "message": message}),
                 UiEvent::SetupDone { ok, message } => {
@@ -116,6 +118,9 @@ impl EventListener for ConsoleEmitter {
                 }
                 UiEvent::Probe(payload) => {
                     self.write_line(&format!("@@PROBE_JSON {payload}"));
+                }
+                UiEvent::MergeReady(payload) => {
+                    self.write_line(&format!("@@MERGE_READY {payload}"));
                 }
                 UiEvent::Done(payload) => {
                     if let Some(msg) = payload.get("message").and_then(|x| x.as_str()) {
@@ -193,6 +198,10 @@ impl EventSink {
 
     pub fn probe(&self, payload: Value) {
         self.inner.on_event(UiEvent::Probe(payload));
+    }
+
+    pub fn merge_ready(&self, payload: Value) {
+        self.inner.on_event(UiEvent::MergeReady(payload));
     }
 
     pub fn done(&self, payload: Value) {
